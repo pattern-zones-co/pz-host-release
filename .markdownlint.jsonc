@@ -1,0 +1,2 @@
+// markdownlint (CI). Docs wrap at ~100 columns; tables use |---|.
+{ "MD013": false, "MD060": false }

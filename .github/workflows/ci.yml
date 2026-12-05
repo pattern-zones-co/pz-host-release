@@ -1,0 +1,50 @@
+name: CI
+
+# The required check for the Standard ruleset: markdown lint, local links (relative paths and
+# #anchors; no network), flake evaluation, and every check in the flake (unit, module, vm).
+# Pull requests only: nothing runs on push or on merges to main.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: DavidAnson/markdownlint-cli2-action@v25
+        with:
+          globs: "**/*.md"
+
+      - uses: lycheeverse/lychee-action@v2
+        with:
+          args: --offline --no-progress --include-fragments "**/*.md"
+          fail: true
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: "system-features = nixos-test benchmark big-parallel kvm"
+
+      - name: nix flake check
+        run: nix flake check --no-build
+
+      # Every check in the flake, listed at run time so a new check is gated without editing this.
+      - name: Build checks
+        run: |
+          checks=$(nix eval --json .#checks.x86_64-linux --apply builtins.attrNames | jq -r '.[]')
+          echo "checks: $checks"
+          nix build -L $(printf '.#checks.x86_64-linux.%s ' $checks)

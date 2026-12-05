@@ -37,6 +37,17 @@ nix build -L .#checks.x86_64-linux.{unit,module,vm}   # vm: ~10 min, needs KVM
 
 `bash tests/pz-host-release.sh` runs the unit tests alone, in seconds.
 
+CI (`.github/workflows/ci.yml`) runs on pull requests only, never on push or merge. Its one job,
+`check`, is the required status check: markdownlint, lychee (offline links), `nix flake check
+--no-build` and `nix build -L` of every `.#checks.x86_64-linux.*`, VM included. Locally:
+
+```bash
+nix run nixpkgs#markdownlint-cli2 -- "**/*.md"
+nix run nixpkgs#lychee -- --offline --no-progress --include-fragments "**/*.md"
+```
+
+plus the two commands above.
+
 ## Agent skills
 
 ### Issue tracker
