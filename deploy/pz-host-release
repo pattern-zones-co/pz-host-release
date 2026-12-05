@@ -212,8 +212,9 @@ set_profile() {
 # or firing, its rollback runs, or an activation runs. Only states known to
 # be settled count as not live; anything else, an empty answer or an error
 # from systemd counts as live, so a live pending is never cleared as stale.
-# A transient timer stays "elapsed" after its service is gone, also when
-# that rollback failed: elapsed is settled.
+# After the timer's rollback, also a failed one, --collect unloads both
+# rollback units: dead (not-found), as the VM test shows. A timer left
+# "elapsed" is settled too.
 pending_live() {
     local timer rollback activation
     timer=$(unit_prop SubState "$ROLLBACK_UNIT.timer") || return 0
