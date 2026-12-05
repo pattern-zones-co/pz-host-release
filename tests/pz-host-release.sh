@@ -6,7 +6,7 @@
 #
 #   bash tests/pz-host-release.sh [deploy-dir]
 #
-# Also built as checks.x86_64-linux.pz-host-release-unit.
+# Also built as checks.x86_64-linux.unit.
 
 set -uo pipefail
 
@@ -19,8 +19,8 @@ fail() { FAILS=$((FAILS + 1)); echo "FAIL: $*" >&2; }
 
 SHA=0123456789abcdef0123456789abcdef01234567
 SHA2=89abcdef0123456789abcdef0123456789abcdef
-PREV=/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-infra-2-prev
-NEW=/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-infra-2-new
+PREV=/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nixos-system-host-a-prev
+NEW=/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nixos-system-host-a-new
 
 # --- pz-host-release-ssh -----------------------------------------------------------
 
@@ -125,7 +125,20 @@ run_release() {
         activation_running() { [[ -e "$T/activation-running" ]]; }
         arm_rollback() { echo "arm $SHA" >> "$T/calls"; touch "$T/armed"; }
         disarm_rollback() { echo "disarm" >> "$T/calls"; rm -f "$T/armed"; }
-        rollback_live() { [[ -e "$T/armed" ]]; }
+        # systemd's view of the units: $T/armed is a waiting timer, else
+        # $T/timer-state (default elapsed); $T/rollback-state (default
+        # inactive); $T/systemctl-fails makes every query fail.
+        unit_prop() {
+            [[ ! -e "$T/systemctl-fails" ]] || return 1
+            case "$2" in
+                "$ROLLBACK_UNIT.timer")
+                    if [[ -e "$T/armed" ]]; then echo waiting; else cat "$T/timer-state" 2>/dev/null || echo elapsed; fi ;;
+                "$ROLLBACK_UNIT.service") cat "$T/rollback-state" 2>/dev/null || echo inactive ;;
+                "$ACTIVATE_UNIT.service")
+                    if [[ -e "$T/activation-running" ]]; then echo active; else echo inactive; fi ;;
+                *) return 1 ;;
+            esac
+        }
         set_profile() { echo "profile $1" >> "$T/calls"; }
         main "$@"
     ) > "$T/out" 2>&1
@@ -330,6 +343,37 @@ expect_rc 75 "deploy while an orphaned activation runs" "$SHA2"
 check "pending with a live activation is not stale" not_called "stale"
 check "live activation: nothing built" not_called "build"
 check "live activation: pending kept" grep -qx "sha=$SHA" "$T/state/pending"
+
+# Pending whose liveness systemd does not settle: busy, never cleared as
+# stale. <name> <file to create> [<content>]
+expect_live_pending() {
+    setup
+    expect_rc 0 "deploy" "$SHA"
+    rm "$T/armed"
+    if [[ $# -eq 3 ]]; then echo "$3" > "$T/$2"; else touch "$T/$2"; fi
+    : > "$T/calls"
+    expect_rc 75 "deploy, pending: $1" "$SHA2"
+    check "$1: not stale" not_called "stale"
+    check "$1: nothing built" not_called "build"
+    check "$1: pending kept" grep -qx "sha=$SHA" "$T/state/pending"
+}
+# The timer fired; its rollback waits for the lock or runs.
+expect_live_pending "timer running" timer-state running
+expect_live_pending "rollback service starting" rollback-state activating
+# systemd fails or gives an answer outside the known states.
+expect_live_pending "systemctl fails" systemctl-fails
+expect_live_pending "timer state unknown" timer-state ""
+
+# Timer gone (dead) and its rollback service failed: stale
+setup
+expect_rc 0 "deploy" "$SHA"
+rm "$T/armed"
+echo dead > "$T/timer-state"
+echo failed > "$T/rollback-state"
+: > "$T/calls"
+expect_rc 0 "deploy over a pending whose rollback failed" "$SHA2"
+check "failed rollback: stale pending journaled" called "journal stale pending from $SHA; host on $NEW"
+check "failed rollback: stale pending replaced" grep -qx "sha=$SHA2" "$T/state/pending"
 
 # Malformed pending: refused, never activated
 setup

@@ -51,7 +51,7 @@ let
   pzHostReleaseSsh = pkgs.writeShellApplication {
     name = "pz-host-release-ssh";
     runtimeInputs = [ pkgs.coreutils pkgs.util-linux ];
-    text = builtins.replaceStrings [ "@pzHostRelease@" ] [ "${pzHostRelease}/bin/pz-host-release" ]
+    text = lib.replaceStrings [ "@pzHostRelease@" ] [ "${pzHostRelease}/bin/pz-host-release" ]
       (builtins.readFile ../deploy/pz-host-release-ssh);
   };
 

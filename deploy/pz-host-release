@@ -192,14 +192,9 @@ arm_rollback() {
         -- "$self" rollback "$SHA"
 }
 
-# The rollback timer is armed (waiting) or firing, or its rollback runs.
-# A transient timer stays "elapsed" after its service is gone, also when
-# that rollback failed: elapsed alone is not live.
-rollback_live() {
-    local state
-    state=$(systemctl show --property=SubState --value "$ROLLBACK_UNIT.timer" 2>/dev/null) || state=""
-    [[ "$state" == waiting || "$state" == running ]] \
-        || systemctl is-active --quiet "$ROLLBACK_UNIT.service"
+# unit_prop <property> <unit>: the value; false if systemd cannot say.
+unit_prop() {
+    systemctl show --property="$1" --value "$2" 2>/dev/null
 }
 
 disarm_rollback() {
@@ -212,6 +207,23 @@ set_profile() {
 }
 
 # --- pending state ----------------------------------------------------------
+
+# Something will still settle the pending deploy: the rollback timer is armed
+# or firing, its rollback runs, or an activation runs. Only states known to
+# be settled count as not live; anything else, an empty answer or an error
+# from systemd counts as live, so a live pending is never cleared as stale.
+# A transient timer stays "elapsed" after its service is gone, also when
+# that rollback failed: elapsed is settled.
+pending_live() {
+    local timer rollback activation
+    timer=$(unit_prop SubState "$ROLLBACK_UNIT.timer") || return 0
+    rollback=$(unit_prop ActiveState "$ROLLBACK_UNIT.service") || return 0
+    activation=$(unit_prop ActiveState "$ACTIVATE_UNIT.service") || return 0
+    case "$timer" in dead | elapsed) ;; *) return 0 ;; esac
+    case "$rollback" in inactive | failed) ;; *) return 0 ;; esac
+    case "$activation" in inactive | failed) ;; *) return 0 ;; esac
+    return 1
+}
 
 write_pending() {
     printf 'sha=%s\nnew=%s\nprev=%s\n' "$SHA" "$1" "$2" > "$PENDING.tmp"
@@ -291,7 +303,7 @@ fetch_and_check() {
 do_deploy() {
     take_lock 1800
     if read_pending; then
-        if rollback_live || activation_running; then
+        if pending_live; then
             die "$EX_BUSY" "deploy $P_SHA awaits confirm or rollback (at most ${ROLLBACK_SECS}s)"
         fi
         # Stale (infra-2#28): the deploy that wrote it died, or the timer's

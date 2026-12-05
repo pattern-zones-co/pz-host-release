@@ -69,6 +69,8 @@ or activates. A **Consumer** may take it the same way for its own deploy and nev
 The file that exists, root-readable only, exactly while a **Pending deploy** or a **Stale pending**
 is on the host. It is written and removed only under the **Host lock**, so a **Consumer** holding
 the lock that sees no Pending file knows no **Host release** is in flight. A **Consumer** only
-reads it: if present, it releases the lock and waits, at most the **Confirm window** plus a margin,
-before trying again. Its lines are `sha=<40-hex commit>`, `new=<store path>` and
+reads it, never writes or deletes it: if present, it releases the lock, waits and tries again. The
+**Confirm window** bounds the wait for a **Confirm**, not for a **Rollback**, whose **Revert** can
+take minutes more; a **Consumer** that still finds the file when its own deadline passes fails, and
+never proceeds. Only the next **Deploy** clears a **Stale pending**. Its lines are `sha=<40-hex commit>`, `new=<store path>` and
 `prev=<store path>`, in that order; later versions may add lines, never change these three.

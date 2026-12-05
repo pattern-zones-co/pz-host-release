@@ -52,8 +52,10 @@ let
   # The contract is read-only: a consumer reads it, never sets it.
   setsLockFile = host { pz.hostRelease.lockFile = "/tmp/other.lock"; };
   setsPendingFile = host { pz.hostRelease.pendingFile = "/tmp/other"; };
+  setsRollbackSecs = host { pz.hostRelease.rollbackSecs = 60; };
   rejected = c: !(builtins.tryEval (builtins.deepSeq c.pz.hostRelease.lockFile
-    (builtins.deepSeq c.pz.hostRelease.pendingFile true))).success;
+    (builtins.deepSeq c.pz.hostRelease.pendingFile
+      (builtins.deepSeq c.pz.hostRelease.rollbackSecs true)))).success;
 
   badRepo = host { pz.hostRelease.configRepo = "example-hosts"; };
 
@@ -67,6 +69,8 @@ let
     "pending file is under /run/pz-host-release" = defaults.pz.hostRelease.pendingFile == "/run/pz-host-release/pending";
     "a consumer cannot set lockFile" = rejected setsLockFile;
     "a consumer cannot set pendingFile" = rejected setsPendingFile;
+    "a consumer cannot set rollbackSecs" = rejected setsRollbackSecs;
+    "confirm window is 180 s" = defaults.pz.hostRelease.rollbackSecs == 180;
     "configRepo must be owner/name" = !(builtins.tryEval (builtins.deepSeq badRepo.pz.hostRelease.package.drvPath true)).success;
     "deploy user keeps the CI key" = builtins.any (k: lib.hasSuffix ciKey k && lib.hasInfix "pz-host-release-ssh" k) (keysOf withAppKey);
     "deploy user takes a consumer's key" = builtins.elem ''restrict,command="/run/current-system/sw/bin/app-deploy-ssh" ${appKey}'' (keysOf withAppKey);
@@ -85,7 +89,8 @@ let
     PZ_HOST_RELEASE_LIB_ONLY=1
     source ${c.pz.hostRelease.package}/bin/pz-host-release
     printf '%s\n' "REPO_URL=$REPO_URL" "REPO_DIR=$REPO_DIR" "FLAKE_CONFIG=$FLAKE_CONFIG" \
-      "LOCK_FILE=$LOCK_FILE" "PENDING=$PENDING" "DEPLOY_KEY=$DEPLOY_KEY" > $out
+      "LOCK_FILE=$LOCK_FILE" "PENDING=$PENDING" "DEPLOY_KEY=$DEPLOY_KEY" \
+      "ROLLBACK_SECS=$ROLLBACK_SECS" > $out
   '';
 in
 pkgs.runCommand "pz-host-release-module" { } ''
@@ -104,10 +109,11 @@ pkgs.runCommand "pz-host-release-module" { } ''
   expect $d "LOCK_FILE=${defaults.pz.hostRelease.lockFile}" "script takes the exported lock file"
   expect $d "PENDING=${defaults.pz.hostRelease.pendingFile}" "script writes the exported pending file"
   expect $d "DEPLOY_KEY=/var/lib/pz-host-release/github_deploy_key" "script uses the keygen's key"
+  expect $d "ROLLBACK_SECS=${toString defaults.pz.hostRelease.rollbackSecs}" "script waits the exported confirm window"
   o=${constants overridden "overridden"}
   expect $o "FLAKE_CONFIG=host-b" "script builds an overridden flake config"
   expect $o "REPO_DIR=/srv/elsewhere" "script checks out to an overridden dir"
 
-  echo "module tests: $(( ${toString (builtins.length (lib.attrNames evalCases))} + 8 - fails )) passed, $fails failed"
+  echo "module tests: $(( ${toString (builtins.length (lib.attrNames evalCases))} + 9 - fails )) passed, $fails failed"
   [ "$fails" -eq 0 ] && touch $out
 ''
