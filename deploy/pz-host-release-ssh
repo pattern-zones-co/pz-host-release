@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+#
+# pz-host-release-ssh - the deploy user's only command (authorized_keys
+# `restrict,command="<store path>/bin/pz-host-release-ssh"`, set by
+# modules/pz-host-release.nix).
+#
+# Accepts exactly one SSH command line from CI:
+#
+#   <sha>            deploy that commit of main (40 hex)
+#   confirm <sha>    CI reached the host again after the deploy
+#
+# Anything else, including an interactive login, is refused before sudo.
+# Valid input is passed, as separate arguments, to
+# `sudo -n <store path>/bin/pz-host-release`, which validates again.
+#
+# Spec: infra-1 docs/agent-human-separation.md#deploy (infra-1 ADR-0007).
+
+set -euo pipefail
+
+PZ_HOST_RELEASE=@pzHostRelease@
+SUDO=/run/wrappers/bin/sudo
+
+SHA_RE='^[0-9a-f]{40}$'
+
+refuse() {
+    echo "pz-host-release-ssh: refused: $1" >&2
+    logger -t pz-host-release-ssh -- "refused: $1" 2>/dev/null || true
+    exit 64
+}
+
+# Validate the whole line, then split it. The line is never evaluated by a
+# shell; the character check runs before splitting so no glob or IFS trick
+# survives to `read`. Sets ARGS.
+validate_line() {
+    local line="$1"
+    [[ -n "$line" ]] || refuse "no command (interactive login is not allowed)"
+    [[ "${#line}" -le 60 ]] || refuse "command too long"
+    [[ "$line" =~ ^[a-z0-9\ ]+$ ]] || refuse "unexpected characters"
+
+    local -a f
+    read -r -a f <<< "$line"
+    [[ "$line" == "${f[*]}" ]] || refuse "fields must be separated by single spaces"
+    case "${#f[@]}" in
+        1)
+            [[ "${f[0]}" =~ $SHA_RE ]] || refuse "expected a 40-hex sha"
+            ;;
+        2)
+            [[ "${f[0]}" == "confirm" ]] || refuse "unknown verb"
+            [[ "${f[1]}" =~ $SHA_RE ]] || refuse "expected a 40-hex sha"
+            ;;
+        *)
+            refuse "expected '<sha>' or 'confirm <sha>'"
+            ;;
+    esac
+    ARGS=("${f[@]}")
+}
+
+if [[ "${PZ_HOST_RELEASE_SSH_LIB_ONLY:-}" == "1" ]]; then
+    # shellcheck disable=SC2317  # exit only when executed, not sourced
+    return 0 2>/dev/null || exit 0
+fi
+
+ARGS=()
+validate_line "${SSH_ORIGINAL_COMMAND:-}"
+exec "$SUDO" -n "$PZ_HOST_RELEASE" "${ARGS[@]}"

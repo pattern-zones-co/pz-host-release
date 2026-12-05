@@ -1,0 +1,406 @@
+#!/usr/bin/env bash
+#
+# pz-host-release - deploy one commit of the host's config repo to this host,
+# as root.
+#
+#   pz-host-release <sha>           build <sha>, activate it with `test`, arm
+#                                   the rollback timer
+#   pz-host-release confirm <sha>   CI reached the host again over a fresh
+#                                   tunnel: cancel the timer, make <sha> the
+#                                   boot default
+#   pz-host-release rollback <sha>  the timer's action; systemd only, never sudo
+#
+# Run <sha> and confirm only through `sudo -n` from pz-host-release-ssh (the
+# deploy user's forced command); sudoers allows the deploy user this one store
+# path.
+#
+# Deploy: validate again; take the host lock; fetch main with the host's
+# read-only deploy key; refuse unless <sha> is on main; build
+# nixosConfigurations.<FLAKE_CONFIG> at exactly that rev; record the running system;
+# arm a systemd timer that re-activates it in ROLLBACK_SECS; activate the new
+# system with `switch-to-configuration test` (no boot entry, in its own unit
+# so a dropped SSH session cannot cut it short).
+#
+# If no confirm arrives in time (the new config broke sshd, cloudflared or
+# the network), the timer re-activates the previous system. A reboot before
+# confirm also lands on the previous system: `test` leaves the boot entry.
+#
+# Output and exit code go back to CI while the session lasts; the activation
+# outlives it and logs to the journal (unit pz-host-release-activate). One
+# journald outcome line (tag pz-host-release) per run, plus one per failed
+# revert attempt.
+#
+# A deploy that changes this script hands over mid-flight: the old version
+# deploys and arms the timer, the new one confirms. Keep the pending file's
+# format and the unit names compatible across versions.
+#
+# The @...@ values are substituted by modules/pz-host-release.nix; LOCK_FILE,
+# PENDING and ROLLBACK_SECS are its read-only coordination contract options
+# (GLOSSARY.md).
+#
+# Spec: infra-1 docs/agent-human-separation.md#deploy (infra-1 ADR-0007).
+
+set -euo pipefail
+umask 077
+
+REPO_DIR=@repoDir@
+REPO_URL=@repoUrl@
+DEPLOY_KEY=@deployKey@
+KNOWN_HOSTS=@knownHosts@
+FLAKE_CONFIG=@flakeConfig@
+SYSTEM_PROFILE=/nix/var/nix/profiles/system
+STATE_DIR=@stateDir@
+PENDING=@pendingFile@
+LOCK_FILE=@lockFile@
+ROLLBACK_UNIT=@rollbackUnit@
+ACTIVATE_UNIT=@activateUnit@
+ROLLBACK_SECS=@rollbackSecs@
+REVERT_TRIES=3
+REVERT_RETRY_SECS=15   # > logind's UserStopDelaySec (10 s); see revert()
+
+SHA_RE='^[0-9a-f]{40}$'
+STORE_RE='^/nix/store/[0-9a-z]{32}-[A-Za-z0-9._+-]+$'
+
+# Exit codes (distinct so CI output is unambiguous)
+EX_FAILED=1      # build or activation failed (activation: already rolled back)
+EX_USAGE=64      # bad input
+EX_REFUSED=65    # not on main, nothing to confirm, wrong system running
+EX_UNKNOWN=70    # activation failed and so did the revert: host state unknown
+EX_BUSY=75       # lock held, a deploy awaits confirm, activation still running
+
+MODE=""
+SHA=""
+OUTCOME="unfinished"
+P_SHA="" P_NEW="" P_PREV=""
+
+journal() {
+    logger -t pz-host-release -- "$*" 2>/dev/null || true
+}
+
+# Messages for CI. The session may be gone (the activation stopped the
+# tunnel): a failed write must not stop the deploy, so never let one fail.
+say() {
+    printf 'pz-host-release: %s\n' "$*" 2>/dev/null || true
+}
+
+warn() {
+    printf 'pz-host-release: %s\n' "$*" >&2 2>/dev/null || true
+}
+
+die() {
+    local code="$1"
+    shift
+    warn "$*"
+    OUTCOME="refused($code): $*"
+    exit "$code"
+}
+
+# Every mode sets OUTCOME before a normal exit; "unfinished" means it did not
+# get there (set -e, or a signal), whatever $? says.
+on_exit() {
+    local rc=$?
+    journal "mode=${MODE:-?} sha=${SHA:-?} outcome=${OUTCOME} rc=${rc}"
+}
+
+on_signal() {
+    OUTCOME="killed(SIG$1)"
+    exit "$2"
+}
+
+require_root() {
+    [[ "$EUID" -eq 0 ]] || die "$EX_USAGE" "must run as root (via sudo from pz-host-release-ssh)"
+}
+
+parse_args() {
+    case "$#:${1:-}" in
+        1:*)
+            MODE=deploy
+            SHA="$1"
+            ;;
+        2:confirm)
+            MODE=confirm
+            SHA="$2"
+            ;;
+        2:rollback)
+            # The timer's action only. Through sudo it would let CI undo a
+            # deploy it could not confirm; it has workflow_dispatch for that.
+            [[ -z "${SUDO_USER:-}" ]] || die "$EX_USAGE" "rollback runs from the timer only"
+            MODE=rollback
+            SHA="$2"
+            ;;
+        *)
+            die "$EX_USAGE" "usage: pz-host-release <sha> | confirm <sha>"
+            ;;
+    esac
+    [[ "$SHA" =~ $SHA_RE ]] || die "$EX_USAGE" "expected a 40-hex sha"
+}
+
+take_lock() {
+    local wait="$1"
+    install -d -m 0700 "$STATE_DIR"
+    exec 9> "$LOCK_FILE"
+    flock -w "$wait" 9 || die "$EX_BUSY" "another pz-host-release holds $LOCK_FILE"
+}
+
+# --- system seams (replaced in tests) -------------------------------------
+
+git_repo() {
+    GIT_SSH_COMMAND="ssh -i $DEPLOY_KEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$KNOWN_HOSTS -o StrictHostKeyChecking=yes -o BatchMode=yes" \
+        git -C "$REPO_DIR" "$@"
+}
+
+current_system() {
+    readlink -f /run/current-system
+}
+
+# Build the config at exactly $SHA; print the store path. The out-link is a
+# GC root until confirm moves the system into the profile.
+build_system() {
+    nix build --no-write-lock-file --print-out-paths \
+        --out-link "$STATE_DIR/new-system" \
+        "git+file://$REPO_DIR?rev=$SHA#nixosConfigurations.$FLAKE_CONFIG.config.system.build.toplevel"
+}
+
+# activate <system> <test|boot>. In a transient unit, so the activation
+# finishes even if this process loses its SSH session. Its output goes to the
+# journal, not to the session (no --pipe): with --pipe, switch-to-configuration
+# died writing to the session the activation had just cut by stopping
+# cloudflared, between stopping units and starting them (infra-2#24). The
+# output is copied to CI afterwards, if the session is still there.
+activate() {
+    local cursor rc=0
+    cursor=$(journalctl --quiet --lines=0 --show-cursor 2>/dev/null) || true
+    [[ "$cursor" == "-- cursor: "* ]] && cursor=${cursor#-- cursor: } || cursor=""
+    systemd-run --quiet --collect --wait --service-type=exec \
+        --unit="$ACTIVATE_UNIT" -- "$1/bin/switch-to-configuration" "$2" || rc=$?
+    if [[ -n "$cursor" ]]; then
+        journalctl --quiet --no-pager --output=cat --unit="$ACTIVATE_UNIT.service" \
+            --after-cursor="$cursor" 2>/dev/null || true
+    fi
+    return "$rc"
+}
+
+activation_running() {
+    systemctl is-active --quiet "$ACTIVATE_UNIT.service"
+}
+
+arm_rollback() {
+    local self
+    self=$(readlink -f "${BASH_SOURCE[0]}")
+    systemd-run --quiet --collect --unit="$ROLLBACK_UNIT" \
+        --on-active="${ROLLBACK_SECS}s" --timer-property=AccuracySec=1s \
+        -- "$self" rollback "$SHA"
+}
+
+# unit_prop <property> <unit>: the value; false if systemd cannot say.
+unit_prop() {
+    systemctl show --property="$1" --value "$2" 2>/dev/null
+}
+
+disarm_rollback() {
+    systemctl stop "$ROLLBACK_UNIT.timer" "$ROLLBACK_UNIT.service" 2>/dev/null || true
+    systemctl reset-failed "$ROLLBACK_UNIT.timer" "$ROLLBACK_UNIT.service" 2>/dev/null || true
+}
+
+set_profile() {
+    nix-env --profile "$SYSTEM_PROFILE" --set "$1"
+}
+
+# --- pending state ----------------------------------------------------------
+
+# Something will still settle the pending deploy: the rollback timer is armed
+# or firing, its rollback runs, or an activation runs. Only states known to
+# be settled count as not live; anything else, an empty answer or an error
+# from systemd counts as live, so a live pending is never cleared as stale.
+# After the timer's rollback, also a failed one, --collect unloads both
+# rollback units: dead (not-found), as the VM test shows. A timer left
+# "elapsed" is settled too.
+pending_live() {
+    local timer rollback activation
+    timer=$(unit_prop SubState "$ROLLBACK_UNIT.timer") || return 0
+    rollback=$(unit_prop ActiveState "$ROLLBACK_UNIT.service") || return 0
+    activation=$(unit_prop ActiveState "$ACTIVATE_UNIT.service") || return 0
+    case "$timer" in dead | elapsed) ;; *) return 0 ;; esac
+    case "$rollback" in inactive | failed) ;; *) return 0 ;; esac
+    case "$activation" in inactive | failed) ;; *) return 0 ;; esac
+    return 1
+}
+
+write_pending() {
+    printf 'sha=%s\nnew=%s\nprev=%s\n' "$SHA" "$1" "$2" > "$PENDING.tmp"
+    mv -f "$PENDING.tmp" "$PENDING"
+}
+
+# Sets P_SHA, P_NEW, P_PREV; false if nothing is pending.
+read_pending() {
+    [[ -f "$PENDING" ]] || return 1
+    local key value
+    while IFS='=' read -r key value; do
+        case "$key" in
+            sha) P_SHA="$value" ;;
+            new) P_NEW="$value" ;;
+            prev) P_PREV="$value" ;;
+        esac
+    done < "$PENDING"
+    [[ "$P_SHA" =~ $SHA_RE && "$P_NEW" =~ $STORE_RE && "$P_PREV" =~ $STORE_RE ]] \
+        || die "$EX_REFUSED" "$PENDING is malformed; inspect it by hand"
+}
+
+clear_pending() {
+    rm -f "$PENDING" "$STATE_DIR/new-system"
+}
+
+# Re-activate the system that ran before the pending deploy. Lock held.
+# An orphaned activation (its pz-host-release lost the SSH session) may still be
+# running in ACTIVATE_UNIT; wait for it, as the unit name is reused.
+#
+# Up to REVERT_TRIES times: switch-to-configuration aborts midway, after
+# stopping units and before starting them, when a logind user goes away
+# while it reloads user units ("Failed to get GID for <user>: Unknown
+# object"), e.g. a user manager stopping UserStopDelaySec (10 s) after its
+# last session closed (infra-2#27). A run started after that has passed
+# starts what the aborted one left stopped.
+# Retrying hides no failure: switch-to-configuration reports every unit left
+# failed (exit 4), on each try. Each failed try is journaled, so a rolled-back
+# outcome that needed a retry shows.
+# False if every re-activation failed; pending then stays for the timer.
+revert() {
+    local i rc
+    for ((i = 0; i < 120; i++)); do
+        activation_running || break
+        sleep 5
+    done
+    for ((i = 1; i <= REVERT_TRIES; i++)); do
+        warn "rolling back to $P_PREV (attempt $i of $REVERT_TRIES)"
+        rc=0
+        activate "$P_PREV" test || rc=$?
+        if ((rc == 0)); then
+            clear_pending
+            return 0
+        fi
+        journal "mode=$MODE sha=$SHA revert-attempt=$i/$REVERT_TRIES rc=$rc"
+        warn "re-activating $P_PREV failed (rc=$rc)"
+        ((i == REVERT_TRIES)) || sleep "$REVERT_RETRY_SECS"
+    done
+    return 1
+}
+
+# --- modes ------------------------------------------------------------------
+
+fetch_and_check() {
+    if [[ ! -d "$REPO_DIR/.git" ]]; then
+        git init --quiet "$REPO_DIR"
+    fi
+    git_repo fetch --quiet --no-tags "$REPO_URL" "+refs/heads/main:refs/remotes/origin/main" \
+        || die "$EX_REFUSED" "could not fetch main (network, or the deploy key has no access)"
+    git_repo cat-file -e "$SHA^{commit}" 2>/dev/null \
+        || die "$EX_REFUSED" "$SHA is not on main"
+    git_repo merge-base --is-ancestor "$SHA" refs/remotes/origin/main \
+        || die "$EX_REFUSED" "$SHA is not on main"
+    # For a human reading the checkout; the build pins ?rev= regardless.
+    git_repo -c advice.detachedHead=false checkout --quiet --force --detach "$SHA"
+}
+
+do_deploy() {
+    take_lock 1800
+    if read_pending; then
+        if pending_live; then
+            die "$EX_BUSY" "deploy $P_SHA awaits confirm or rollback (at most ${ROLLBACK_SECS}s)"
+        fi
+        # Stale (infra-2#28): the deploy that wrote it died, or the timer's
+        # rollback failed. Nothing will clear it. Re-activating its prev
+        # would be wrong once the host has moved on by hand.
+        local running
+        running=$(current_system)
+        journal "stale pending from $P_SHA; host on $running"
+        warn "stale pending from $P_SHA; host on $running; clearing it"
+        clear_pending
+        P_SHA="" P_NEW="" P_PREV=""
+    fi
+    journal "mode=deploy sha=$SHA outcome=started"
+    fetch_and_check
+
+    local new prev
+    new=$(build_system) || die "$EX_FAILED" "build of $SHA failed; nothing changed"
+    [[ "$new" =~ $STORE_RE ]] || die "$EX_FAILED" "build printed an unexpected path: $new"
+    prev=$(current_system)
+    [[ "$prev" =~ $STORE_RE ]] || die "$EX_FAILED" "cannot resolve /run/current-system"
+    say "built $SHA: $new (running: $prev)"
+
+    # Arm before activating: whatever happens next, the timer brings back prev.
+    P_SHA="$SHA" P_NEW="$new" P_PREV="$prev"
+    write_pending "$new" "$prev"
+    disarm_rollback
+    arm_rollback
+
+    # The timer stays armed until the host is back on prev: if the revert
+    # fails too, or this process dies, the timer tries again.
+    if ! activate "$new" test; then
+        if ! revert; then
+            OUTCOME="activation-failed,revert-failed,host-state-unknown"
+            warn "activation of $SHA failed and so did the revert to $prev;" \
+                "host state unknown; the rollback timer retries ${ROLLBACK_SECS}s after the deploy"
+            exit "$EX_UNKNOWN"
+        fi
+        disarm_rollback
+        OUTCOME="activation-failed,rolled-back"
+        warn "activation of $SHA failed; rolled back to $prev"
+        exit "$EX_FAILED"
+    fi
+    OUTCOME="testing"
+    say "$SHA active (test). Confirm within ${ROLLBACK_SECS}s or it rolls back to $prev."
+}
+
+do_confirm() {
+    take_lock 300
+    read_pending || die "$EX_REFUSED" "no deploy awaits confirm (rolled back, or never activated)"
+    [[ "$P_SHA" == "$SHA" ]] || die "$EX_REFUSED" "the pending deploy is $P_SHA, not $SHA"
+    ! activation_running || die "$EX_BUSY" "activation of $SHA is still running"
+    [[ "$(current_system)" == "$P_NEW" ]] \
+        || die "$EX_REFUSED" "running system is not $SHA's build (activation failed?); the timer rolls back"
+
+    disarm_rollback
+    set_profile "$P_NEW"
+    activate "$P_NEW" boot
+    clear_pending
+    OUTCOME="switched"
+    say "$SHA confirmed; it is now the boot default"
+}
+
+do_rollback() {
+    take_lock 1800
+    if ! read_pending || [[ "$P_SHA" != "$SHA" ]]; then
+        OUTCOME="stale-timer,no-op"
+        say "nothing pending for $SHA; nothing to roll back"
+        return 0
+    fi
+    if ! revert; then
+        OUTCOME="rollback-failed,host-state-unknown"
+        warn "re-activating $P_PREV failed; host state unknown"
+        exit "$EX_UNKNOWN"
+    fi
+    OUTCOME="rolled-back(no-confirm)"
+}
+
+main() {
+    trap on_exit EXIT
+    # A lost SSH session (SIGHUP, or SIGPIPE on the next write) must not cut
+    # a deploy short between activation and revert; see say().
+    trap '' HUP PIPE
+    trap 'on_signal TERM 143' TERM
+    trap 'on_signal INT 130' INT
+    require_root
+    parse_args "$@"
+    case "$MODE" in
+        deploy) do_deploy ;;
+        confirm) do_confirm ;;
+        rollback) do_rollback ;;
+    esac
+}
+
+if [[ "${PZ_HOST_RELEASE_LIB_ONLY:-}" == "1" ]]; then
+    # shellcheck disable=SC2317  # exit only when executed, not sourced
+    return 0 2>/dev/null || exit 0
+fi
+
+main "$@"
