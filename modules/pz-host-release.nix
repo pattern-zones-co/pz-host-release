@@ -22,7 +22,16 @@
 let
   cfg = config.pz.hostRelease;
 
+  # Written once here, baked into the script (@name@) and used by the units
+  # below, so script and module cannot drift apart. lockFile and pendingFile
+  # are options (the coordination contract).
   stateDir = "/run/pz-host-release";
+  keyDirName = "pz-host-release"; # systemd StateDirectory=, under /var/lib
+  deployKey = "/var/lib/${keyDirName}/github_deploy_key";
+  knownHostsEtc = "pz-host-release/github_known_hosts"; # environment.etc name
+  knownHosts = "/etc/${knownHostsEtc}";
+  rollbackUnit = "pz-host-release-rollback";
+  activateUnit = "pz-host-release-activate";
   repoName = lib.last (lib.splitString "/" cfg.configRepo);
 
   pzHostRelease = pkgs.writeShellApplication {
@@ -36,13 +45,30 @@ let
       config.systemd.package
     ];
     text = lib.replaceStrings
-      [ "@repoDir@" "@repoUrl@" "@flakeConfig@" "@pendingFile@" "@lockFile@" "@rollbackSecs@" ]
+      [
+        "@repoDir@"
+        "@repoUrl@"
+        "@deployKey@"
+        "@knownHosts@"
+        "@flakeConfig@"
+        "@stateDir@"
+        "@pendingFile@"
+        "@lockFile@"
+        "@rollbackUnit@"
+        "@activateUnit@"
+        "@rollbackSecs@"
+      ]
       [
         (lib.escapeShellArg cfg.checkoutDir)
         (lib.escapeShellArg "git@github.com:${cfg.configRepo}.git")
+        (lib.escapeShellArg deployKey)
+        (lib.escapeShellArg knownHosts)
         (lib.escapeShellArg cfg.flakeConfig)
+        (lib.escapeShellArg stateDir)
         (lib.escapeShellArg cfg.pendingFile)
         (lib.escapeShellArg cfg.lockFile)
+        (lib.escapeShellArg rollbackUnit)
+        (lib.escapeShellArg activateUnit)
         (toString cfg.rollbackSecs)
       ]
       (builtins.readFile ../deploy/pz-host-release);
@@ -149,27 +175,27 @@ in
       }];
     }];
 
-    environment.etc."pz-host-release/github_known_hosts".text = githubKnownHosts;
+    environment.etc.${knownHostsEtc}.text = githubKnownHosts;
 
     systemd.tmpfiles.rules = [ "d ${cfg.checkoutDir} 0700 root root -" ];
 
     systemd.services.pz-host-release-keygen = {
       description = "Generate pz-host-release's GitHub deploy key";
       wantedBy = [ "multi-user.target" ];
-      unitConfig.ConditionPathExists = "!/var/lib/pz-host-release/github_deploy_key";
+      unitConfig.ConditionPathExists = "!${deployKey}";
       serviceConfig = {
         Type = "oneshot";
         RemainAfterExit = true;
-        StateDirectory = "pz-host-release";
+        StateDirectory = keyDirName;
         StateDirectoryMode = "0700";
         UMask = "0077";
       };
       script = ''
         ${pkgs.openssh}/bin/ssh-keygen -q -t ed25519 -N "" \
           -C "pz-host-release@${config.networking.hostName}" \
-          -f /var/lib/pz-host-release/github_deploy_key
+          -f ${deployKey}
         echo "Add to ${cfg.configRepo} as a READ-ONLY deploy key:"
-        cat /var/lib/pz-host-release/github_deploy_key.pub
+        cat ${deployKey}.pub
       '';
     };
   };

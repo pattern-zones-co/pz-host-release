@@ -45,15 +45,15 @@ umask 077
 
 REPO_DIR=@repoDir@
 REPO_URL=@repoUrl@
-DEPLOY_KEY=/var/lib/pz-host-release/github_deploy_key
-KNOWN_HOSTS=/etc/pz-host-release/github_known_hosts
+DEPLOY_KEY=@deployKey@
+KNOWN_HOSTS=@knownHosts@
 FLAKE_CONFIG=@flakeConfig@
 SYSTEM_PROFILE=/nix/var/nix/profiles/system
-STATE_DIR=/run/pz-host-release
+STATE_DIR=@stateDir@
 PENDING=@pendingFile@
 LOCK_FILE=@lockFile@
-ROLLBACK_UNIT=pz-host-release-rollback
-ACTIVATE_UNIT=pz-host-release-activate
+ROLLBACK_UNIT=@rollbackUnit@
+ACTIVATE_UNIT=@activateUnit@
 ROLLBACK_SECS=@rollbackSecs@
 REVERT_TRIES=3
 REVERT_RETRY_SECS=15   # > logind's UserStopDelaySec (10 s); see revert()
