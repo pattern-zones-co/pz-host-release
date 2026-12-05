@@ -45,6 +45,6 @@ jobs:
       # Every check in the flake, listed at run time so a new check is gated without editing this.
       - name: Build checks
         run: |
-          checks=$(nix eval --json .#checks.x86_64-linux --apply builtins.attrNames | jq -r '.[]')
-          echo "checks: $checks"
-          nix build -L $(printf '.#checks.x86_64-linux.%s ' $checks)
+          nix eval --json .#checks.x86_64-linux --apply builtins.attrNames \
+            | jq -r '.[] | ".#checks.x86_64-linux." + .' \
+            | xargs -t nix build -L
