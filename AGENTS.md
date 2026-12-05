@@ -32,7 +32,7 @@ Done means all green:
 
 ```bash
 nix flake check --no-build
-nix build -L .#checks.x86_64-linux.{unit,module,vm}   # vm: ~10 min, needs KVM
+nix build -L .#checks.x86_64-linux.{unit,module,vm}   # vm: ~4 min (CI run), needs KVM
 ```
 
 `bash tests/pz-host-release.sh` runs the unit tests alone, in seconds.
