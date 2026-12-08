@@ -1,7 +1,7 @@
 {
   description = "pz-host-release: the restricted CI deploy routine for Pattern Zones NixOS hosts";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs = { self, nixpkgs }:
     let
